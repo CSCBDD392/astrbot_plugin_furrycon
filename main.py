@@ -76,8 +76,8 @@ MSG_NETWORK_DOWN = "网站暂时无法访问，已为您发送上次缓存的兽
 MSG_NETWORK_DOWN_NO_CACHE = "网站暂时无法访问，且本地暂无缓存，请稍后再试"
 MSG_RENDER_TIMEOUT = "长图渲染超时了（服务器繁忙），请稍后再试"
 MSG_RENDER_FAILED = "长图渲染失败，请把日志发给管理员排查"
+MSG_SERVER_ERROR = "插件服务器出现本地故障，请联系管理员检查日志"
 MSG_ADMIN_ONLY = "该操作仅限管理员使用哦"
-MSG_REFRESH_BUSY = "正在生成中，请稍后再试~"
 
 # 星期
 WEEKDAY_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
@@ -508,7 +508,7 @@ class ViewBuilder:
     "astrbot_plugin_furrycon",
     "furrycon_author",
     "生成兽聚倒计时长图：下一站海报 + 按月分组全部兽聚",
-    "v2.0.1",
+    "v2.0.2",
 )
 class FurryConPlugin(Star):
     """兽聚倒计时长图插件。"""
@@ -813,14 +813,20 @@ class FurryConPlugin(Star):
     # ------------------------------------------------------------------
 
     async def _ensure_image(self, force: bool = False) -> tuple[Optional[str], str]:
-        """返回 (本地图片路径, 提示文案)。"""
+        """返回 (本地图片路径, 提示文案)。
+
+        并发策略（重要）：
+        - 缓存有效时直接命中，零等待；
+        - 缓存失效/强制刷新时，所有请求进入锁**排队等待**，
+          先拿到锁的负责生成，后到的等它生成完直接读缓存。
+          这样多人同时发指令时，每个人都能拿到图，而不是只有第一个成功。
+        """
         if not force and self._is_cache_fresh() and self._has_cache_image():
             logger.info("[兽聚] 命中缓存（24 小时内），跳过重新生成")
             return self.cache_image_path, ""
 
-        if self._lock.locked() and not self._has_cache_image():
-            logger.warning("[兽聚] 已有生成任务在进行，且无可用缓存")
-            return None, MSG_REFRESH_BUSY
+        if self._lock.locked():
+            logger.info("[兽聚] 已有生成任务在进行，本次请求排队等待")
 
         async with self._lock:
             # 双重检查，防止等锁期间已被别人刷新
@@ -852,12 +858,28 @@ class FurryConPlugin(Star):
                 if "海报" in str(exc) or "载荷" in str(exc) or "活动" in str(exc):
                     return None, MSG_PARSE_FAILED
                 return None, MSG_RENDER_FAILED
-            except (httpx.HTTPError, OSError) as exc:
+            except OSError as exc:
+                # 本地文件系统问题（缓存目录不可写、磁盘满等），不是网络问题。
+                # 常见于 Docker 挂载目录权限错误，提示要指向环境而不是"网站挂了"
+                logger.error(
+                    f"[兽聚] 本地文件读写失败（服务端问题）：{type(exc).__name__}: {exc}，"
+                    f"请检查目录权限：{self.cache_dir}"
+                )
+                if self._has_cache_image():
+                    return self.cache_image_path, ""
+                return None, MSG_SERVER_ERROR
+            except httpx.HTTPError as exc:
                 logger.error(f"[兽聚] 网络请求失败：{type(exc).__name__}: {exc}")
                 if self._has_cache_image():
                     logger.info("[兽聚] 降级使用旧缓存")
                     return self.cache_image_path, MSG_NETWORK_DOWN
                 return None, MSG_NETWORK_DOWN_NO_CACHE
+            except KeyError as exc:
+                # v1 时代的 `{}[key]` 写法会把 KeyError 当 ValueError 处理，这里兜住
+                logger.error(f"[兽聚] 数据结构缺少字段：{exc}", exc_info=True)
+                if self._has_cache_image():
+                    return self.cache_image_path, MSG_NETWORK_DOWN
+                return None, MSG_PARSE_FAILED
             except Exception as exc:  # noqa: BLE001 - 兜底，防止插件崩溃
                 logger.error(f"[兽聚] 生成异常：{type(exc).__name__}: {exc}", exc_info=True)
                 await self._close_browser()

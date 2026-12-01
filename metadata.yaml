@@ -1,7 +1,7 @@
 name: astrbot_plugin_furrycon
 display_name: 兽聚倒计时
 desc: 发送「兽聚」生成兽聚倒计时长图：下一站封面 + 按月分组的全部兽聚，24 小时缓存。
-version: v2.0.1
+version: v2.0.2
 author: cscbdd392
 repo: https://github.com/cscbdd392/astrbot_plugin_furrycon
 support_platforms:
