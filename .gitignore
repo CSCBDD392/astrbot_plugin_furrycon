@@ -1,5 +1,9 @@
-# --- 插件运行时缓存（自动生成） ---
+# --- 旧版缓存目录（v2.0.x 会把缓存写在这里，v2.1.0 起已改到 data/plugin_data/） ---
 /cache/
+
+# --- AstrBot 运行时数据目录（运行时数据统一由 AstrBot 管理，不提交） ---
+data/
+plugin_data/
 
 # --- Python ---
 __pycache__/

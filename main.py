@@ -20,6 +20,7 @@ import base64
 import json
 import os
 import re
+import shutil
 import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
@@ -29,11 +30,14 @@ from jinja2 import Environment
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.star import Context, Star, register
+from astrbot.api.star import Context, Star, StarTools, register
 
 # ---------------------------------------------------------------------------
 # 常量配置
 # ---------------------------------------------------------------------------
+
+# 插件名，用于确定 plugin_data 下的数据目录
+PLUGIN_NAME = "astrbot_plugin_furrycon"
 
 # 数据来源：furryfurry 兽聚倒计时页（Nuxt 3 SSR）
 SOURCE_URL = "https://furryfurry.cn/countdown"
@@ -508,7 +512,7 @@ class ViewBuilder:
     "astrbot_plugin_furrycon",
     "furrycon_author",
     "生成兽聚倒计时长图：下一站海报 + 按月分组全部兽聚",
-    "v2.0.2",
+    "v2.1.0",
 )
 class FurryConPlugin(Star):
     """兽聚倒计时长图插件。"""
@@ -517,7 +521,10 @@ class FurryConPlugin(Star):
         super().__init__(context)
 
         self.plugin_dir = os.path.dirname(os.path.abspath(__file__))
-        self.cache_dir = os.path.join(self.plugin_dir, "cache")
+        # 数据目录必须放在 AstrBot 统一的 plugin_data 下，
+        # 而不是插件安装目录——后者在升级/重装插件时会被整体替换，
+        # 也不利于用户数据迁移与审计。
+        self.cache_dir = self._resolve_data_dir()
         self.cache_image_path = os.path.join(self.cache_dir, CACHE_IMAGE_NAME)
         self.cache_time_path = os.path.join(self.cache_dir, CACHE_TIME_NAME)
 
@@ -529,10 +536,78 @@ class FurryConPlugin(Star):
 
         self._env = Environment(autoescape=True)
 
+    def _resolve_data_dir(self) -> str:
+        """解析插件数据目录，并把旧版本的缓存迁移过来。
+
+        优先使用 AstrBot 官方接口 ``StarTools.get_data_dir(插件名)``，
+        结果是 ``<AstrBot>/data/plugin_data/astrbot_plugin_furrycon``。
+        这样缓存不会写进插件安装目录：升级/重装插件不会丢数据，
+        也便于用户统一迁移与审计。
+
+        兼容处理：v2.0.x 及更早版本把缓存写在 ``<插件目录>/cache``，
+        这里会自动把旧缓存搬到新位置。
+        """
         try:
-            os.makedirs(self.cache_dir, exist_ok=True)
+            data_dir = StarTools.get_data_dir(PLUGIN_NAME)
+            cache_dir = str(data_dir)
+        except Exception as exc:  # noqa: BLE001
+            # StarTools 未初始化等异常不应导致插件无法加载，
+            # 回退到官方约定的 plugin_data 相对路径
+            logger.warning(
+                f"[兽聚] StarTools.get_data_dir 不可用（{type(exc).__name__}: {exc}），"
+                f"回退到 data/plugin_data/{PLUGIN_NAME}"
+            )
+            try:
+                from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+
+                cache_dir = os.path.join(
+                    str(get_astrbot_data_path()), "plugin_data", PLUGIN_NAME
+                )
+            except Exception:  # noqa: BLE001
+                # 最后兜底：插件目录下的 cache（仅极端情况下使用）
+                cache_dir = os.path.join(self.plugin_dir, "cache")
+
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
         except OSError as exc:
-            logger.error(f"[兽聚] 创建缓存目录失败：{self.cache_dir}，原因：{exc}")
+            logger.error(f"[兽聚] 创建数据目录失败：{cache_dir}，原因：{exc}")
+
+        self._migrate_legacy_cache(cache_dir)
+        return cache_dir
+
+    def _migrate_legacy_cache(self, new_dir: str) -> None:
+        """把旧版本写在插件安装目录下的缓存迁移到新的数据目录。"""
+        legacy_dir = os.path.join(self.plugin_dir, "cache")
+        if os.path.normcase(os.path.abspath(legacy_dir)) == os.path.normcase(
+            os.path.abspath(new_dir)
+        ):
+            return
+        if not os.path.isdir(legacy_dir):
+            return
+
+        moved = 0
+        for name in (CACHE_IMAGE_NAME, CACHE_TIME_NAME):
+            src = os.path.join(legacy_dir, name)
+            dst = os.path.join(new_dir, name)
+            # 新位置已有数据时不覆盖，直接跳过
+            if not os.path.isfile(src) or os.path.exists(dst):
+                continue
+            try:
+                shutil.move(src, dst)
+                moved += 1
+            except OSError as exc:
+                logger.warning(f"[兽聚] 迁移旧缓存失败（{name}）：{exc}")
+
+        if moved:
+            logger.info(
+                f"[兽聚] 已将 {moved} 个旧缓存文件从插件目录迁移到 {new_dir}"
+            )
+        # 旧目录空了就顺手删掉，保持插件目录干净
+        try:
+            if not os.listdir(legacy_dir):
+                os.rmdir(legacy_dir)
+        except OSError:
+            pass
 
     # ------------------------------------------------------------------
     # 生命周期

@@ -30,16 +30,31 @@ AstrBot 插件：群友发送 `兽聚`，Bot 抓取 [Furry百科 · 兽聚倒计
 
 ### 方式 B：手动部署
 
+插件本体（**只读，不含任何用户数据**）：
+
 ```text
 <AstrBot>/data/plugins/astrbot_plugin_furrycon/
 ├── main.py
 ├── metadata.yaml
 ├── requirements.txt
 ├── README.md
-└── cache/              # 运行时自动创建
-    ├── countdown.png   # 生成的长图
-    └── countdown.time  # 生成时间戳
+├── LICENSE
+└── .gitignore
 ```
+
+运行时数据（**由 AstrBot 统一管理**，不在插件目录内）：
+
+```text
+<AstrBot>/data/plugin_data/astrbot_plugin_furrycon/
+├── countdown.png   # 生成的长图
+└── countdown.time  # 生成时间戳
+```
+
+> 数据目录通过官方接口 `StarTools.get_data_dir("astrbot_plugin_furrycon")` 解析，
+> 符合 AstrBot 插件规范：**升级或重装插件不会丢失已生成的缓存**，
+> 也便于用户备份、迁移与审计。
+>
+> 从 v2.0.x 升级时，旧的 `<插件目录>/cache/` 会被**自动迁移**到新位置，无需手动处理。
 
 ---
 
@@ -104,6 +119,29 @@ Nuxt 3 载荷是一个**值池数组**：
 
 缓存图会用 **PNG 魔数**校验，发现脏数据自动清理重生成。
 
+### 3.4 数据目录规范
+
+运行时数据**不写在插件安装目录里**，而是通过官方接口放到 AstrBot 统一的数据目录：
+
+```python
+from astrbot.api.star import StarTools
+
+data_dir = StarTools.get_data_dir("astrbot_plugin_furrycon")
+# -> <AstrBot>/data/plugin_data/astrbot_plugin_furrycon
+```
+
+这样做的好处：
+
+- **升级不丢数据**：插件目录在更新/重装时会被整体替换，缓存放在里面会一起被清掉；
+- **便于迁移与审计**：用户数据集中在 `data/plugin_data/<插件名>/`，备份时一目了然；
+- **符合插件市场审核要求**。
+
+回退策略（保证插件在任何情况下都能加载）：
+`StarTools.get_data_dir()` → `get_astrbot_data_path()/plugin_data/<插件名>` → 插件目录下 `cache/`。
+
+**自动迁移**：从 v2.0.x 升级时，旧的 `<插件目录>/cache/` 里的文件会被搬到新目录，
+搬完若旧目录为空则自动删除。
+
 ---
 
 ## 四、本地环境踩坑记录
@@ -133,7 +171,32 @@ Nuxt 3 载荷是一个**值池数组**：
 - 任何超时或异常**强制销毁并重建 Chromium**；
 - 复用前用 `browser.is_connected()` 探活。
 
-### 坑 3：缓存目录不可写被误报成「网站挂了」
+### 坑 3：缓存写在插件安装目录，被插件市场审核打回 🔴
+
+**现象**：提交到 AstrBot 插件市场后，自动安全检查不通过：
+
+> 数据持久化路径不合规：插件将缓存目录设在自身安装目录下，
+> 而不是 `data/plugin_data/astrbot_plugin_furrycon`，会影响用户数据迁移和审计。
+
+**原因**：v2.0.x 用 `os.path.dirname(__file__)/cache` 存放缓存。
+插件目录在**升级或重装插件时会被整体替换**，缓存放里面既会丢数据，也不符合规范。
+
+**修复**：改用官方接口
+
+```python
+from astrbot.api.star import StarTools
+data_dir = StarTools.get_data_dir("astrbot_plugin_furrycon")
+# -> <AstrBot>/data/plugin_data/astrbot_plugin_furrycon
+```
+
+并加了**自动迁移**：升级后把旧 `<插件目录>/cache/` 里的文件搬到新位置，旧目录空了就删掉。
+同时加了三级回退（`StarTools` → `get_astrbot_data_path()` → 插件目录），
+保证任何环境下插件都能正常加载。
+
+> 教训：**永远不要把用户数据写进插件安装目录**。插件目录属于"程序"，
+> 随时可能被替换；用户数据应放在 `data/plugin_data/<插件名>/`。
+
+### 坑 4：缓存目录不可写被误报成「网站挂了」
 
 **现象**：Docker 挂载目录权限错误时，回复「网站暂时无法访问」。
 
@@ -142,14 +205,14 @@ Nuxt 3 载荷是一个**值池数组**：
 **修复**：`OSError` 单独捕获，提示「插件服务器出现本地故障，请联系管理员检查日志」，
 日志里直接打印出不可写的目录路径。
 
-### 坑 4：缩略图串行下载太慢
+### 坑 5：缩略图串行下载太慢
 
 **现象**：23 张缩略图串行下载耗时 11~13 秒，叠加渲染后总耗时逼近超时。
 
 **修复**：改为并发下载（`MAX_IMAGE_CONCURRENCY = 8`），降到约 6~7 秒。
 对站点也更友好——并发度可控。
 
-### 坑 5：Windows 中文显示成方块
+### 坑 6：Windows 中文显示成方块
 
 **现象**：渲染出的长图中文变方块。
 
@@ -163,7 +226,7 @@ Nuxt 3 载荷是一个**值池数组**：
 apt-get install -y fonts-noto-cjk
 ```
 
-### 坑 6：Docker 里 Chromium 起不来
+### 坑 7：Docker 里 Chromium 起不来
 
 **原因**：缺少 Chromium 及其系统依赖。
 
@@ -176,7 +239,7 @@ playwright install --with-deps chromium
 
 代码里已带 `--no-sandbox --disable-dev-shm-usage --disable-gpu`，适配容器环境。
 
-### 坑 7：`metadata.yaml` 带 UTF-8 BOM 导致解析失败
+### 坑 8：`metadata.yaml` 带 UTF-8 BOM 导致解析失败
 
 **现象**：插件加载报 metadata 格式错误。
 
@@ -185,7 +248,7 @@ playwright install --with-deps chromium
 **修复**：仓库已提供 `.gitattributes` 强制 LF，且 CI 无关。
 手动改文件时请用 **UTF-8 无 BOM** 保存。
 
-### 坑 8：`httpx` 版本过旧
+### 坑 9：`httpx` 版本过旧
 
 `requirements.txt` 要求 `httpx>=0.27`。AstrBot 自带的是 0.28.1，通常无需处理；
 若自行装过更老版本，可能出现 `Timeout` 参数不兼容。
