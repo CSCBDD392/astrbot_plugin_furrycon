@@ -64,12 +64,18 @@ TZ = timezone(timedelta(hours=8))
 MAX_EVENTS = 40
 # 渲染宽度（px）
 RENDER_WIDTH = 560
-# 渲染超时（秒）
-RENDER_TIMEOUT = 60
+# 分阶段超时（秒）：任何单一阶段卡死都能被及时发现并重置浏览器
+BROWSER_START_TIMEOUT = 30
+PAGE_TIMEOUT = 40
+SCREENSHOT_TIMEOUT = 45
+# 缩略图并发下载数量
+MAX_IMAGE_CONCURRENCY = 8
 
 MSG_PARSE_FAILED = "获取失败，网站可能改版了，请联系管理员"
 MSG_NETWORK_DOWN = "网站暂时无法访问，已为您发送上次缓存的兽聚信息"
 MSG_NETWORK_DOWN_NO_CACHE = "网站暂时无法访问，且本地暂无缓存，请稍后再试"
+MSG_RENDER_TIMEOUT = "长图渲染超时了（服务器繁忙），请稍后再试"
+MSG_RENDER_FAILED = "长图渲染失败，请把日志发给管理员排查"
 MSG_ADMIN_ONLY = "该操作仅限管理员使用哦"
 MSG_REFRESH_BUSY = "正在生成中，请稍后再试~"
 
@@ -502,7 +508,7 @@ class ViewBuilder:
     "astrbot_plugin_furrycon",
     "furrycon_author",
     "生成兽聚倒计时长图：下一站海报 + 按月分组全部兽聚",
-    "v2.0.0",
+    "v2.0.1",
 )
 class FurryConPlugin(Star):
     """兽聚倒计时长图插件。"""
@@ -537,18 +543,7 @@ class FurryConPlugin(Star):
 
     async def terminate(self):
         """释放浏览器资源，避免残留进程。"""
-        if self._browser is not None:
-            try:
-                await self._browser.close()
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"[兽聚] 关闭浏览器失败：{exc}")
-            self._browser = None
-        if self._playwright is not None:
-            try:
-                await self._playwright.stop()
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"[兽聚] 停止 Playwright 失败：{exc}")
-            self._playwright = None
+        await self._close_browser()
         logger.info("[兽聚] 插件已卸载")
 
     # ------------------------------------------------------------------
@@ -651,66 +646,166 @@ class FurryConPlugin(Star):
         async with httpx.AsyncClient(
             headers=HTTP_HEADERS, timeout=HTTP_TIMEOUT, follow_redirects=True
         ) as client:
+            # 并发下载：23 张缩略图串行下载在网络慢时可能耗时十几秒，
+            # 这里用信号量控制并发度，兼顾速度与对站点的压力
+            sem = asyncio.Semaphore(MAX_IMAGE_CONCURRENCY)
+
+            async def fetch_one(key_url: str) -> str:
+                async with sem:
+                    return await self._fetch_image_data_uri(client, key_url)
+
+            tasks: dict[str, asyncio.Task] = {}
             for group in view["groups"]:
                 for item in group["items"]:
                     src = url_map.get(item["title"], "")
-                    item["thumb"] = await self._fetch_image_data_uri(client, src)
+                    if item["title"] not in tasks:
+                        tasks[item["title"]] = asyncio.create_task(fetch_one(src))
+            hero_task = None
             if view["hero"]:
-                view["hero"]["image"] = await self._fetch_image_data_uri(
-                    client, view["hero"].get("image", "")
+                hero_task = asyncio.create_task(
+                    fetch_one(view["hero"].get("image", ""))
                 )
+
+            results = await asyncio.gather(*tasks.values(), return_exceptions=True)
+            resolved = {}
+            for title, res in zip(tasks.keys(), results):
+                resolved[title] = res if isinstance(res, str) else ""
+
+            for group in view["groups"]:
+                for item in group["items"]:
+                    item["thumb"] = resolved.get(item["title"], "")
+            if view["hero"] and hero_task is not None:
+                hero_res = await hero_task
+                view["hero"]["image"] = hero_res if isinstance(hero_res, str) else ""
 
     # ------------------------------------------------------------------
     # 渲染
     # ------------------------------------------------------------------
 
     async def _ensure_browser(self):
-        """懒加载 Playwright 与 Chromium。"""
+        """懒加载 Playwright 与 Chromium（带超时与失败重试）。"""
         if self._browser is not None:
-            return self._browser
-        from playwright.async_api import async_playwright
-
-        self._playwright = await async_playwright().start()
-        self._browser = await self._playwright.chromium.launch(
-            args=["--no-sandbox", "--disable-dev-shm-usage"]
-        )
-        logger.info("[兽聚] Chromium 已启动")
-        return self._browser
-
-    async def _render(self, view: dict) -> bytes:
-        """把视图数据渲染成 PNG 字节流。"""
-        html = self._env.from_string(HTML_TEMPLATE).render(**view)
-        browser = await self._ensure_browser()
-        page = await browser.new_page(
-            viewport={"width": RENDER_WIDTH, "height": 900},
-            device_scale_factor=2,  # 2 倍图，群聊里更清晰
-        )
-        try:
-            await page.set_content(html, wait_until="load")
-            # 等字体与图片稳定
+            # 检查浏览器是否仍存活，避免复用已崩溃的实例
             try:
-                await page.wait_for_load_state("networkidle", timeout=10000)
+                if self._browser.is_connected():
+                    return self._browser
             except Exception:  # noqa: BLE001
                 pass
-            image_bytes = await page.screenshot(full_page=True, type="png")
+            logger.warning("[兽聚] 检测到浏览器已断开，正在重启")
+            await self._close_browser()
+
+        from playwright.async_api import async_playwright
+
+        t0 = time.time()
+        logger.info("[兽聚] 正在启动 Chromium ...")
+        self._playwright = await asyncio.wait_for(
+            async_playwright().start(), timeout=BROWSER_START_TIMEOUT
+        )
+        self._browser = await asyncio.wait_for(
+            self._playwright.chromium.launch(
+                args=[
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                    "--disable-extensions",
+                    "--no-first-run",
+                ]
+            ),
+            timeout=BROWSER_START_TIMEOUT,
+        )
+        logger.info(f"[兽聚] Chromium 启动完成，耗时 {time.time() - t0:.1f}s")
+        return self._browser
+
+    async def _close_browser(self) -> None:
+        """安全关闭浏览器与 Playwright（失败也不抛异常）。"""
+        if self._browser is not None:
+            try:
+                await asyncio.wait_for(self._browser.close(), timeout=15)
+            except Exception:  # noqa: BLE001
+                pass
+            self._browser = None
+        if self._playwright is not None:
+            try:
+                await asyncio.wait_for(self._playwright.stop(), timeout=15)
+            except Exception:  # noqa: BLE001
+                pass
+            self._playwright = None
+
+    async def _render(self, view: dict) -> bytes:
+        """把视图数据渲染成 PNG 字节流。
+
+        每个阶段都单独计时并打日志，一旦卡住能立刻从日志定位；
+        每个阶段都有独立超时，避免整体挂死。
+        """
+        t0 = time.time()
+        html = self._env.from_string(HTML_TEMPLATE).render(**view)
+        logger.info(f"[兽聚] 模板渲染完成，HTML {len(html)} 字符")
+
+        browser = await self._ensure_browser()
+        t1 = time.time()
+        page = await asyncio.wait_for(
+            browser.new_page(
+                viewport={"width": RENDER_WIDTH, "height": 900},
+                device_scale_factor=2,  # 2 倍图，群聊里更清晰
+            ),
+            timeout=PAGE_TIMEOUT,
+        )
+        logger.info(f"[兽聚] 页面创建完成，耗时 {time.time() - t1:.1f}s")
+
+        try:
+            t2 = time.time()
+            await asyncio.wait_for(
+                page.set_content(html, wait_until="load"), timeout=PAGE_TIMEOUT
+            )
+            logger.info(f"[兽聚] HTML 注入完成，耗时 {time.time() - t2:.1f}s")
+
+            # 等图片解码完成（字体与 data URI 图片基本瞬时）
+            t2 = time.time()
+            try:
+                await asyncio.wait_for(
+                    page.evaluate("document.fonts.ready"), timeout=8
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning("[兽聚] 等待字体就绪超时，继续截图")
+            logger.info(f"[兽聚] 字体就绪，耗时 {time.time() - t2:.1f}s")
+
+            t2 = time.time()
+            image_bytes = await asyncio.wait_for(
+                page.screenshot(full_page=True, type="png"), timeout=SCREENSHOT_TIMEOUT
+            )
+            logger.info(f"[兽聚] 截图完成，耗时 {time.time() - t2:.1f}s")
         finally:
-            await page.close()
+            # 无论成功与否都必须关掉页面，否则会泄漏并拖垮后续渲染
+            try:
+                await asyncio.wait_for(page.close(), timeout=10)
+            except Exception:  # noqa: BLE001
+                pass
 
         if not image_bytes.startswith(b"\x89PNG"):
             raise ValueError("渲染结果不是有效 PNG")
+
+        logger.info(f"[兽聚] 渲染总耗时 {time.time() - t0:.1f}s")
         return image_bytes
 
     async def _build_image(self) -> bytes:
         """完整流程：抓数据 → 拼视图 → 内联图片 → 渲染。"""
+        t0 = time.time()
         events = await self._fetch_events()
         today = datetime.now(TZ).date()
         view = ViewBuilder.build(events, today)
         if not view["groups"]:
             raise ValueError("没有可展示的兽聚")
+
+        t1 = time.time()
         await self._inline_images(view, events)
+        logger.info(f"[兽聚] 图片内联完成，耗时 {time.time() - t1:.1f}s")
+
         logger.info(f"[兽聚] 开始渲染长图，共 {view['total']} 场")
         image_bytes = await self._render(view)
-        logger.info(f"[兽聚] 渲染完成，大小 {len(image_bytes)} 字节")
+        logger.info(
+            f"[兽聚] 生成完成，大小 {len(image_bytes)} 字节，"
+            f"总耗时 {time.time() - t0:.1f}s"
+        )
         return image_bytes
 
     # ------------------------------------------------------------------
@@ -734,30 +829,41 @@ class FurryConPlugin(Star):
                 return self.cache_image_path, ""
 
             try:
-                data = await asyncio.wait_for(
-                    self._build_image(), timeout=RENDER_TIMEOUT
-                )
+                data = await self._build_image()
                 self._save_cache(data)
                 return self.cache_image_path, ""
             except asyncio.TimeoutError:
-                logger.error(f"[兽聚] 生成超时（>{RENDER_TIMEOUT}s）")
+                # 单个阶段超时：说明渲染链路可能已经卡死，
+                # 必须丢弃浏览器实例，否则后续调用会复用一个坏浏览器
+                logger.error(
+                    f"[兽聚] 渲染阶段超时（浏览器启动 {BROWSER_START_TIMEOUT}s / "
+                    f"页面 {PAGE_TIMEOUT}s / 截图 {SCREENSHOT_TIMEOUT}s），"
+                    f"正在重置浏览器"
+                )
+                await self._close_browser()
                 if self._has_cache_image():
                     return self.cache_image_path, MSG_NETWORK_DOWN
-                return None, MSG_NETWORK_DOWN_NO_CACHE
+                return None, MSG_RENDER_TIMEOUT
+            except (ValueError, KeyError, IndexError) as exc:
+                logger.error(f"[兽聚] 解析/渲染失败：{exc}", exc_info=True)
+                # 渲染失败也要清掉可能残留的页面与浏览器
+                await self._close_browser()
+                # 区分「数据源改版」和「本地渲染失败」，给出更准确的提示
+                if "海报" in str(exc) or "载荷" in str(exc) or "活动" in str(exc):
+                    return None, MSG_PARSE_FAILED
+                return None, MSG_RENDER_FAILED
             except (httpx.HTTPError, OSError) as exc:
                 logger.error(f"[兽聚] 网络请求失败：{type(exc).__name__}: {exc}")
                 if self._has_cache_image():
                     logger.info("[兽聚] 降级使用旧缓存")
                     return self.cache_image_path, MSG_NETWORK_DOWN
                 return None, MSG_NETWORK_DOWN_NO_CACHE
-            except (ValueError, KeyError, IndexError) as exc:
-                logger.error(f"[兽聚] 解析/渲染失败：{exc}", exc_info=True)
-                return None, MSG_PARSE_FAILED
             except Exception as exc:  # noqa: BLE001 - 兜底，防止插件崩溃
                 logger.error(f"[兽聚] 生成异常：{type(exc).__name__}: {exc}", exc_info=True)
+                await self._close_browser()
                 if self._has_cache_image():
                     return self.cache_image_path, MSG_NETWORK_DOWN
-                return None, MSG_PARSE_FAILED
+                return None, MSG_RENDER_FAILED
 
     async def _reply(self, event: AstrMessageEvent, force: bool = False):
         path, notice = await self._ensure_image(force=force)
