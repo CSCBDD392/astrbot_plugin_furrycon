@@ -16,7 +16,30 @@ AstrBot 插件：群友发送 `兽聚`，Bot 抓取 [Furry百科 · 兽聚倒计
 > 请勿用于商业用途，并遵守数据来源站点的使用条款；如需长期高频使用，建议先联系站点方取得许可。
 
 > 支持平台：**仅 OneBot 11（aiocqhttp）**
-> 依赖：`httpx`、`jinja2`、`playwright`（Chromium 由 AstrBot 已内置）
+> 依赖：`httpx`、`jinja2`、`playwright`（Pillow 由 AstrBot 自带）
+
+### 兼容性
+
+| 项 | 要求 |
+| --- | --- |
+| **AstrBot** | **>= 4.13.0, < 5**（`metadata.yaml` 中已声明 `astrbot_version`） |
+| Python | >= 3.10 |
+| 外部程序 | Chromium（由 `requirements.txt` 的 `playwright` 自动安装） |
+
+> [!IMPORTANT]
+> **AstrBot 本体不自带 Playwright**（官方 `requirements.txt` 只有 `pillow`）。
+> 本插件的 `requirements.txt` 会声明依赖，AstrBot 安装插件时会自动 `pip install playwright`；
+> 但**浏览器二进制需要额外装一次**：
+> ```bash
+> playwright install chromium
+> ```
+> Windows 源码部署若提示找不到 Chromium，执行上面的命令即可。
+> Docker 部署建议用 `playwright install --with-deps chromium` 补齐系统依赖。
+
+**为什么最低是 4.13.0？**
+本插件用 `StarTools.get_data_dir()` 把数据存到 `data/plugin_data/`。
+该接口的 `plugin_name` 参数签名从 **v4.13.0** 起才与现行版本一致（v4.16.0 复核相同）。
+更低版本可能没有该参数或行为不同，会导致数据目录解析异常。
 
 ---
 

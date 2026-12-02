@@ -4,5 +4,7 @@ desc: 发送「兽聚」生成兽聚倒计时长图：下一站封面 + 按月�
 version: v2.1.1
 author: cscbdd392
 repo: https://github.com/cscbdd392/astrbot_plugin_furrycon
+astrbot_version: ">=4.13.0,<5"
+short_desc: 兽聚倒计时长图，查看即将到来的兽聚
 support_platforms:
   - aiocqhttp
