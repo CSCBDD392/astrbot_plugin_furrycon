@@ -512,7 +512,7 @@ class ViewBuilder:
     "astrbot_plugin_furrycon",
     "furrycon_author",
     "生成兽聚倒计时长图：下一站海报 + 按月分组全部兽聚",
-    "v2.1.0",
+    "v2.1.1",
 )
 class FurryConPlugin(Star):
     """兽聚倒计时长图插件。"""
@@ -773,21 +773,35 @@ class FurryConPlugin(Star):
 
         t0 = time.time()
         logger.info("[兽聚] 正在启动 Chromium ...")
-        self._playwright = await asyncio.wait_for(
-            async_playwright().start(), timeout=BROWSER_START_TIMEOUT
-        )
-        self._browser = await asyncio.wait_for(
-            self._playwright.chromium.launch(
-                args=[
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-gpu",
-                    "--disable-extensions",
-                    "--no-first-run",
-                ]
-            ),
-            timeout=BROWSER_START_TIMEOUT,
-        )
+        try:
+            # 先拿到 playwright 管理器再等待启动完成。
+            # 注意：不能直接 `self._playwright = await wait_for(start())`，
+            # 因为 start() 被取消时赋值不会完成，拿不到对象就没法 stop，
+            # 会留下孤儿 node 进程（实测会导致后续 initialize_playwright 报
+            # TargetClosedError）。这里先保存对象引用，保证任何情况下都能清理。
+            pw_manager = async_playwright()
+            self._playwright = await asyncio.wait_for(
+                pw_manager.start(), timeout=BROWSER_START_TIMEOUT
+            )
+            self._browser = await asyncio.wait_for(
+                self._playwright.chromium.launch(
+                    args=[
+                        "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-gpu",
+                        "--disable-extensions",
+                        "--no-first-run",
+                    ]
+                ),
+                timeout=BROWSER_START_TIMEOUT,
+            )
+        except BaseException:
+            # 启动过程中任何异常/取消（含 CancelledError），
+            # 都必须把已经拉起来的 node 子进程收掉，否则会泄漏
+            logger.warning("[兽聚] Chromium 启动中断，正在回收残留资源")
+            await self._close_browser()
+            raise
+
         logger.info(f"[兽聚] Chromium 启动完成，耗时 {time.time() - t0:.1f}s")
         return self._browser
 
@@ -850,9 +864,17 @@ class FurryConPlugin(Star):
             )
             logger.info(f"[兽聚] 截图完成，耗时 {time.time() - t2:.1f}s")
         finally:
-            # 无论成功与否都必须关掉页面，否则会泄漏并拖垮后续渲染
+            # 无论成功、异常还是被取消，都必须关掉页面，否则会泄漏并拖垮后续渲染。
+            # 注意：任务处于「已取消」状态时，await 会立刻抛 CancelledError，
+            # 所以这里用 shield 保护清理动作，保证 close 真正执行。
             try:
-                await asyncio.wait_for(page.close(), timeout=10)
+                await asyncio.shield(asyncio.wait_for(page.close(), timeout=10))
+            except asyncio.CancelledError:
+                # 清理被取消打断：退化为不等待地关闭，再继续向外抛
+                try:
+                    await page.close(run_before_unload=False)
+                except Exception:  # noqa: BLE001
+                    pass
             except Exception:  # noqa: BLE001
                 pass
 

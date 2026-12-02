@@ -171,6 +171,51 @@ data_dir = StarTools.get_data_dir("astrbot_plugin_furrycon")
 - 任何超时或异常**强制销毁并重建 Chromium**；
 - 复用前用 `browser.is_connected()` 探活。
 
+### 坑 2.1：Node 进程泄漏导致 `TargetClosedError` ⚠️
+
+**现象**：日志里出现
+
+```
+playwright._impl._errors.TargetClosedError:
+  Target page, context or browser has been closed
+  in initialize_playwright
+```
+
+之后发 `兽聚` 一直发不出图，`tasklist` 里堆着多个 `node.exe`。
+
+**原因**（v2.0.0 的设计缺陷）：
+
+```python
+# 错误写法
+self._playwright = await asyncio.wait_for(async_playwright().start(), timeout=30)
+self._browser = await asyncio.wait_for(self._playwright.chromium.launch(), timeout=30)
+```
+
+当整条链路被外部超时打断、或任务被取消时：
+
+1. `start()` 已经**拉起 node 子进程**，但 `await` 被取消 → **赋值不完成**，
+   `self._playwright` 仍是 `None`，于是**拿不到对象也就无法 stop**；
+2. 下一次调用会重新 `start()` 一个新 node，旧的**永远泄漏**；
+3. 泄漏的子进程与旧事件循环的管道纠缠，后续 `initialize_playwright`
+   握手失败 → `TargetClosedError`。
+
+**修复**：
+
+- 先保存管理器引用再 await，保证任何情况下都能拿到对象来清理：
+  ```python
+  pw_manager = async_playwright()
+  self._playwright = await asyncio.wait_for(pw_manager.start(), timeout=...)
+  ```
+- 启动过程用 `except BaseException` 兜住（**包含 `CancelledError`**），
+  一旦中断立刻 `_close_browser()` 回收子进程；
+- `page.close()` 用 `asyncio.shield` 保护，避免任务处于取消态时清理动作被直接跳过。
+
+> 教训：**任何 `await` 都可能被取消**。凡是"拉起外部进程"的操作，
+> 都要保证「即使中途被取消，也能拿到句柄把进程收掉」。
+
+**如何自查**：任务管理器里如果长期存在多个 `node.exe` 且体积接近 0，
+基本就是 Playwright 泄漏。v2.1.1 起会自动回收。
+
 ### 坑 3：缓存写在插件安装目录，被插件市场审核打回 🔴
 
 **现象**：提交到 AstrBot 插件市场后，自动安全检查不通过：
